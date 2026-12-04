@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/diskfs/go-diskfs/backend"
@@ -38,6 +39,18 @@ type FileSystem struct {
 	jolietEnabled   bool
 	jolietPathTable *pathTable
 	jolietRootDir   *directoryEntry
+
+	// dirs are the directories read from an image without a workspace,
+	// which can't change: so each is read and parsed once, however many of
+	// its files are opened.
+	dirsMu sync.Mutex
+	dirs   map[string]*cachedDirectory
+}
+
+// cachedDirectory is a directory's entries, and the first of each name.
+type cachedDirectory struct {
+	entries []*directoryEntry
+	byName  map[string]*directoryEntry
 }
 
 // Equal compare if two filesystems are equal
@@ -485,6 +498,15 @@ func (fsm *FileSystem) Open(p string) (iofs.File, error) {
 	if err != nil {
 		return nil, &iofs.PathError{Op: "open", Path: p, Err: err}
 	}
+	if fsm.workspace == "" {
+		// found by name, rather than through every entry
+		if cached, err := fsm.cachedDirectory(dir); err == nil {
+			entries = nil
+			if e := cached.byName[filename]; e != nil {
+				entries = []*directoryEntry{e}
+			}
+		}
+	}
 
 	for _, e := range entries {
 		if e.isSelf || e.isParent {
@@ -535,24 +557,15 @@ func (fsm *FileSystem) OpenFile(p string, flag int) (filesystem.File, error) {
 		}
 
 		// get the directory entries
-		var entries []*directoryEntry
-		entries, err = fsm.readDirectory(dir)
+		cached, err := fsm.cachedDirectory(dir)
 		if err != nil {
 			return nil, fmt.Errorf("could not read directory entries for %s", dir)
 		}
 		// we now know that the directory exists, see if the file exists
-		var targetEntry *directoryEntry
-		for _, e := range entries {
-			eName := e.Name()
-			// cannot do anything with directories
-			if eName == filename && e.IsDir() {
-				return nil, fmt.Errorf("cannot open directory %s as file", p)
-			}
-			if eName == filename {
-				// if we got this far, we have found the file
-				targetEntry = e
-				break
-			}
+		targetEntry := cached.byName[filename]
+		// cannot do anything with directories
+		if targetEntry != nil && targetEntry.IsDir() {
+			return nil, fmt.Errorf("cannot open directory %s as file", p)
 		}
 
 		// see if the file exists
@@ -611,6 +624,16 @@ func (fsm *FileSystem) Stat(name string) (iofs.FileInfo, error) {
 	name = fsm.isoPath(name)
 	dir := path.Dir(name)
 	basename := path.Base(name)
+	if fsm.workspace == "" {
+		cached, err := fsm.cachedDirectory(dir)
+		if err != nil {
+			return nil, fmt.Errorf("could not read directory %s: %v", dir, err)
+		}
+		if e := cached.byName[basename]; e != nil {
+			return e.Info()
+		}
+		return nil, &iofs.PathError{Op: "stat", Path: name, Err: fmt.Errorf("file %s not found in directory %s", basename, dir)}
+	}
 	des, err := fsm.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("could not read directory %s: %v", dir, err)
@@ -627,6 +650,46 @@ func (fsm *FileSystem) Stat(name string) (iofs.FileInfo, error) {
 // When Joliet is enabled and Rock Ridge is not, reads from the Joliet (SVD) tree
 // to get full Unicode filenames.
 func (fsm *FileSystem) readDirectory(p string) ([]*directoryEntry, error) {
+	if fsm.workspace != "" {
+		return fsm.readDirectoryUncached(p)
+	}
+	dir, err := fsm.cachedDirectory(p)
+	if err != nil {
+		return nil, err
+	}
+	return dir.entries, nil
+}
+
+// cachedDirectory returns a directory of an image without a workspace,
+// reading it the first time.
+func (fsm *FileSystem) cachedDirectory(p string) (*cachedDirectory, error) {
+	fsm.dirsMu.Lock()
+	defer fsm.dirsMu.Unlock()
+
+	if dir, ok := fsm.dirs[p]; ok {
+		return dir, nil
+	}
+	entries, err := fsm.readDirectoryUncached(p)
+	if err != nil {
+		return nil, err
+	}
+	dir := &cachedDirectory{entries: entries, byName: make(map[string]*directoryEntry, len(entries))}
+	for _, e := range entries {
+		if e.isSelf || e.isParent {
+			continue
+		}
+		if _, ok := dir.byName[e.Name()]; !ok {
+			dir.byName[e.Name()] = e
+		}
+	}
+	if fsm.dirs == nil {
+		fsm.dirs = map[string]*cachedDirectory{}
+	}
+	fsm.dirs[p] = dir
+	return dir, nil
+}
+
+func (fsm *FileSystem) readDirectoryUncached(p string) ([]*directoryEntry, error) {
 	// use Joliet tree when available and Rock Ridge is not active
 	if fsm.jolietEnabled && !fsm.suspEnabled {
 		return fsm.readDirectoryJoliet(p)
