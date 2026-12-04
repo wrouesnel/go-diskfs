@@ -78,6 +78,8 @@ type streamNode struct {
 	size     int64
 	parent   *streamNode
 	children []*streamNode
+	// named finds children by name, as a directory can hold very many.
+	named map[string]*streamNode
 
 	// number is the directory's path table number.
 	isoName    string
@@ -184,13 +186,7 @@ func buildStreamTree(root *streamNode, files []StreamFile, options StreamOptions
 
 			last := j == len(names)-1
 
-			var next *streamNode
-
-			for _, child := range at.children {
-				if child.name == name {
-					next = child
-				}
-			}
+			next := at.named[name]
 
 			switch {
 			case next == nil:
@@ -199,7 +195,12 @@ func buildStreamTree(root *streamNode, files []StreamFile, options StreamOptions
 					next.file, next.size = i, f.Size
 				}
 
+				if at.named == nil {
+					at.named = map[string]*streamNode{}
+				}
+
 				at.children = append(at.children, next)
+				at.named[name] = next
 			case last || !next.dir:
 				return fmt.Errorf("%s: %w: it's there twice", f.Path, ErrStreamName)
 			}
@@ -237,12 +238,15 @@ func numberStreamTree(root *streamNode) []*streamNode {
 	for i := 0; i < len(dirs); i++ {
 		d := dirs[i]
 
+		for _, child := range d.children {
+			child.jolietName = ucs2Name(child.name)
+		}
+
 		sort.Slice(d.children, func(a, b int) bool {
-			return bytes.Compare(ucs2Name(d.children[a].name), ucs2Name(d.children[b].name)) < 0
+			return bytes.Compare(d.children[a].jolietName, d.children[b].jolietName) < 0
 		})
 
 		for _, child := range d.children {
-			child.jolietName = ucs2Name(child.name)
 
 			if child.dir {
 				dirN++
